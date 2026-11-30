@@ -65,7 +65,7 @@ export default function MapPicker({
         maxZoom: 19,
         attribution: 'Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors',
       }
-    ).addTo(map);
+    ).addTo(map.current);
 
     const icon = L.divIcon({
       className: 'vetstec-map-marker',
