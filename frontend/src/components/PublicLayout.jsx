@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { useClientAuth } from '../context/ClientAuthContext';
 
 const navItems = [
   { to: '/', label: 'Inicio', end: true },
@@ -12,19 +11,9 @@ const navItems = [
 export default function PublicLayout() {
   const [menuOpen, setMenuOpen] = useState(false);
   const { estado } = useAuth();
-  const { estadoCliente } = useClientAuth();
-
-  const enlacesSesion = [];
-  if (estadoCliente === 'autenticado') {
-    enlacesSesion.push({ to: '/mi-cuenta', label: '🐾 Mi cuenta' });
-  }
-  if (estado === 'autenticado') {
-    enlacesSesion.push({ to: '/panel', label: 'Mi panel' });
-  }
-  if (enlacesSesion.length === 0) {
-    enlacesSesion.push({ to: '/acceso', label: 'Iniciar sesión' });
-  }
-  const enlaces = [...navItems, ...enlacesSesion];
+  const enlaces = [...navItems, estado === 'autenticado'
+    ? { to: '/panel', label: 'Mi panel' }
+    : { to: '/acceso', label: 'Iniciar sesión' }];
 
   const closeMenu = () => setMenuOpen(false);
 
