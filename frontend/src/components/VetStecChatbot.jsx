@@ -355,6 +355,12 @@ export default function VetStecChatbot() {
   const [sugerencias, setSugerencias] = useState(config.quickPrompts);
   const [contexto, setContexto] = useState({});
   const [interactionId, setInteractionId] = useState(null);
+  const [estadoIA, setEstadoIA] = useState({
+    verificado: false,
+    iaConfigurada: true,
+    modoUltimo: null,
+    avisoIA: null,
+  });
   const [messages, setMessages] = useState(() => [
     { id: `init-${config.id}`, sender: 'bot', text: config.welcome, actions: [] },
   ]);
@@ -373,6 +379,26 @@ export default function VetStecChatbot() {
     setInteractionId(null);
     setInput('');
   }, [config.id, config.welcome, config.quickPrompts]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelado = false;
+    fetch('/api/asistente/estado')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (cancelado || !json?.success) return;
+        setEstadoIA((prev) => ({
+          ...prev,
+          verificado: true,
+          iaConfigurada: Boolean(json.iaConfigurada),
+          avisoIA: json.iaConfigurada ? null : 'FALTA_API_KEY',
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelado = true;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -422,6 +448,10 @@ export default function VetStecChatbot() {
       text: clean,
     };
 
+    const historialReciente = messages
+      .slice(-6)
+      .map((m) => ({ sender: m.sender, text: m.text }));
+
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setCargando(true);
@@ -445,6 +475,7 @@ export default function VetStecChatbot() {
           mensaje: clean,
           contexto,
           interactionId,
+          historial: historialReciente,
           ...(isOwnerPanel
             ? { idSucursal: window.__vetstecSucursalActiva || null }
             : {}),
@@ -457,7 +488,11 @@ export default function VetStecChatbot() {
         response = await fetch('/api/asistente/publico', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mensaje: clean, contexto }),
+          body: JSON.stringify({
+            mensaje: clean,
+            contexto,
+            historial: historialReciente,
+          }),
           signal: controller.signal,
         });
       }
@@ -466,12 +501,32 @@ export default function VetStecChatbot() {
       if (controller.signal.aborted) return;
 
       if (!response.ok || !json?.success || !json?.data?.respuesta) {
+        if (response.status === 404) {
+          throw new Error(
+            'El servidor API aún no cargó la ruta del asistente. Reinicia tu backend en VetsTec_Serv_Web con "npm run dev".'
+          );
+        }
         throw new Error(
           json?.message || 'No pude procesar tu mensaje en este momento.'
         );
       }
 
-      const { respuesta, actions, sugerencias: nuevasSug, contexto: nuevoCtx, interactionId: nuevoIntId } = json.data;
+      const {
+        respuesta,
+        actions,
+        sugerencias: nuevasSug,
+        contexto: nuevoCtx,
+        interactionId: nuevoIntId,
+        modo,
+        avisoIA,
+      } = json.data;
+
+      setEstadoIA({
+        verificado: true,
+        iaConfigurada: avisoIA !== 'FALTA_API_KEY' && avisoIA !== 'API_KEY_INVALIDA',
+        modoUltimo: modo || null,
+        avisoIA: avisoIA || null,
+      });
 
       if (nuevoCtx) setContexto(nuevoCtx);
       if (nuevoIntId) setInteractionId(nuevoIntId);
@@ -530,7 +585,35 @@ export default function VetStecChatbot() {
                   />
                 </span>
                 <div>
-                  <span className="chatbot-badge">{config.badge}</span>
+                  <div className="chatbot-badge-row">
+                    <span className="chatbot-badge">{config.badge}</span>
+                    {estadoIA.verificado && (
+                      <span
+                        className={`chatbot-ai-pill ${
+                          estadoIA.iaConfigurada && estadoIA.modoUltimo !== 'contextual-bd'
+                            ? 'is-gemini'
+                            : 'is-local'
+                        }`}
+                        title={
+                          estadoIA.avisoIA === 'API_KEY_INVALIDA'
+                            ? 'La clave GEMINI_API_KEY en .env no es válida'
+                            : estadoIA.avisoIA === 'CUOTA_AGOTADA'
+                              ? 'Cuota temporal de Gemini alcanzada; respondiendo con datos reales de BD'
+                              : !estadoIA.iaConfigurada
+                                ? 'Agrega GEMINI_API_KEY en VetsTec_Serv_Web/.env para activar respuestas generativas con Gemini'
+                                : 'Conectado a Gemini IA + PostgreSQL en tiempo real'
+                        }
+                      >
+                        {estadoIA.avisoIA === 'API_KEY_INVALIDA'
+                          ? '⚠️ Clave IA inválida'
+                          : !estadoIA.iaConfigurada
+                            ? '⚙️ Sin clave IA'
+                            : estadoIA.modoUltimo === 'groq'
+                              ? '✨ IA Groq'
+                              : '✨ IA Activa'}
+                      </span>
+                    )}
+                  </div>
                   <h3>{config.title}</h3>
                   <p className="chatbot-header-subtitle">{config.subtitle}</p>
                 </div>

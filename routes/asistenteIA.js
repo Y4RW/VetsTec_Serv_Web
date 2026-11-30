@@ -1,3 +1,7 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const dotenv = require('dotenv');
 const { cuentaVerificadaSQL } = require('../lib/cuentasEstablecimiento');
 
 const DIAS_SEMANA = [
@@ -51,7 +55,10 @@ function resumirHorario(horarios = []) {
   return `${diasTxt} (${rango})`;
 }
 
-module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obtenerCorreoContacto }) {
+module.exports = function registrarAsistenteIA(
+  app,
+  { pool, requireSesion, obtenerCorreoContacto, obtenerSesionClienteOpcional }
+) {
   // Control de frecuencia ligero por IP para el asistente público
   const traficoPorIp = new Map();
   function verificarLimiteIp(ip) {
@@ -70,7 +77,7 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
     actual.cuenta += 1;
     return actual.cuenta <= 35;
   }
-  7
+
   let cacheDirectorio = { vence: 0, datos: [] };
 
   async function obtenerSnapshotPublico() {
@@ -294,50 +301,313 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
   }
 
   /* =========================================================
-     INTEGRACIÓN OPCIONAL CON GEMINI 4 (SDK @google/genai)
+     INTEGRACIÓN CON GEMINI 4 (SDK @google/genai + RECARGA EN CALIENTE DE .env)
      ========================================================= */
 
+  const rutasEnv = [
+    path.resolve(__dirname, '..', '.env'),
+    path.join(os.homedir(), '.env'),
+  ];
+  const cacheArchivosEnv = new Map();
+
+  function leerVariablesEnvActualizadas() {
+    const combinado = {};
+    for (const ruta of rutasEnv) {
+      try {
+        if (!fs.existsSync(ruta)) continue;
+        const stat = fs.statSync(ruta);
+        const previo = cacheArchivosEnv.get(ruta);
+        if (previo && previo.mtimeMs === stat.mtimeMs) {
+          Object.assign(combinado, previo.parsed);
+          continue;
+        }
+        const parsed = dotenv.parse(fs.readFileSync(ruta, 'utf8'));
+        cacheArchivosEnv.set(ruta, { mtimeMs: stat.mtimeMs, parsed });
+        Object.assign(combinado, parsed);
+      } catch {
+        // Ignora errores de lectura de archivos opcionales
+      }
+    }
+    return combinado;
+  }
+
+  function limpiarValorEnv(val) {
+    return String(val || '')
+      .trim()
+      .replace(/^['"]+|['"]+$/g, '')
+      .trim();
+  }
+
+  function normalizarModeloGemini(raw) {
+    const limpio = limpiarValorEnv(raw);
+    if (!limpio) return 'gemini-4-hydrogen';
+    // Sustituye modelos heredados (1.5 / 2.0 / 2.5) por el modelo actual gemini-4-hydrogen
+    if (/^gemini-(1\.5|2\.0|2\.5)/i.test(limpio)) {
+      return 'gemini-4-hydrogen';
+    }
+    return limpio;
+  }
+
+  function obtenerConfiguracionIA() {
+    const archivo = leerVariablesEnvActualizadas();
+    const geminiApiKey = limpiarValorEnv(
+      archivo.GEMINI_API_KEY ||
+        archivo.GEMINI_ADMIN_API_KEY ||
+        archivo.GOOGLE_API_KEY ||
+        process.env.GEMINI_API_KEY ||
+        process.env.GEMINI_ADMIN_API_KEY ||
+        process.env.GOOGLE_API_KEY
+    );
+    const geminiModeloRaw = limpiarValorEnv(
+      archivo.GEMINI_MODEL ||
+        archivo.GEMINI_ADMIN_MODEL ||
+        process.env.GEMINI_MODEL ||
+        process.env.GEMINI_ADMIN_MODEL
+    );
+    const geminiModelo = normalizarModeloGemini(geminiModeloRaw);
+
+    const groqApiKey = limpiarValorEnv(
+      archivo.GROQ_API_KEY || process.env.GROQ_API_KEY
+    );
+    const groqModelo =
+      limpiarValorEnv(archivo.GROQ_MODEL || process.env.GROQ_MODEL) ||
+      'llama-3.3-70b-versatile';
+
+    return {
+      geminiApiKey,
+      geminiModelo,
+      geminiModeloSustituido: Boolean(geminiModeloRaw && geminiModeloRaw !== geminiModelo),
+      groqApiKey,
+      groqModelo,
+      iaConfigurada: Boolean(geminiApiKey || groqApiKey),
+    };
+  }
+
+  function formatearEntradaConHistorial(mensaje, historial = []) {
+    if (!Array.isArray(historial) || historial.length === 0) {
+      return mensaje;
+    }
+    const turnos = historial
+      .slice(-6)
+      .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+      .map((m) => `${m.sender === 'user' ? 'Usuario' : 'Asistente'}: ${m.text.trim().slice(0, 350)}`);
+
+    if (!turnos.length) return mensaje;
+    return `Contexto reciente de la conversación:\n${turnos.join('\n')}\n\nMensaje actual del usuario: ${mensaje}`;
+  }
+
+  async function consultarGroq({ groqApiKey, groqModelo, systemInstruction, mensaje, historial = [] }) {
+    if (!groqApiKey) return { resultado: null, avisoIA: 'FALTA_API_KEY' };
+
+    const mensajesChat = [
+      { role: 'system', content: systemInstruction },
+      ...(Array.isArray(historial)
+        ? historial
+            .slice(-6)
+            .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+            .map((m) => ({
+              role: m.sender === 'user' ? 'user' : 'assistant',
+              content: m.text.trim().slice(0, 500),
+            }))
+        : []),
+      { role: 'user', content: mensaje },
+    ];
+
+    const modelosCandidatos = Array.from(
+      new Set([groqModelo, 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'].filter(Boolean))
+    );
+
+    let ultimoAviso = 'ERROR_PROVEEDOR';
+
+    for (const mod of modelosCandidatos) {
+      try {
+        const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: mod,
+            messages: mensajesChat,
+            temperature: 0.35,
+            max_tokens: 450,
+          }),
+        });
+
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) {
+          const errMsg = String(data?.error?.message || `HTTP ${resp.status}`);
+          if (resp.status === 401 || /invalid_api_key|Invalid API Key/i.test(errMsg)) {
+            console.warn('Error de autenticación en Groq API:', errMsg);
+            return { resultado: null, avisoIA: 'API_KEY_INVALIDA' };
+          }
+          if (resp.status === 429) {
+            ultimoAviso = 'CUOTA_AGOTADA';
+          }
+          continue;
+        }
+
+        const texto = data?.choices?.[0]?.message?.content;
+        if (typeof texto === 'string' && texto.trim()) {
+          return {
+            resultado: {
+              texto: texto.trim(),
+              interactionId: null,
+              modelo: mod,
+              origen: 'groq',
+            },
+            avisoIA: null,
+          };
+        }
+      } catch (err) {
+        console.warn('Aviso en consulta Groq:', err.message);
+      }
+    }
+
+    return { resultado: null, avisoIA: ultimoAviso };
+  }
+
   let clienteGemini = null;
-  async function consultarGemini({ systemInstruction, mensaje, interactionId }) {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) return null;
+  let claveClienteActual = '';
+
+  async function consultarSoloGemini({ geminiApiKey, modeloPreferido, systemInstruction, mensaje, interactionId, historial = [] }) {
+    if (!geminiApiKey) {
+      return { resultado: null, avisoIA: 'FALTA_API_KEY' };
+    }
 
     try {
-      if (!clienteGemini) {
-        const { GoogleGenAI } = await import('@google/genai');
-        clienteGemini = new GoogleGenAI({ apiKey });
+      if (!clienteGemini || claveClienteActual !== geminiApiKey) {
+        let GoogleGenAI;
+        try {
+          ({ GoogleGenAI } = require('@google/genai'));
+        } catch {
+          ({ GoogleGenAI } = await import('@google/genai'));
+        }
+        clienteGemini = new GoogleGenAI({ apiKey: geminiApiKey });
+        claveClienteActual = geminiApiKey;
       }
 
-      const modelo = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
-      const interaction = await clienteGemini.interactions.create({
-        model: modelo,
-        system_instruction: systemInstruction,
-        input: mensaje,
-        ...(typeof interactionId === 'string' && interactionId.trim()
-          ? { previous_interaction_id: interactionId.trim() }
-          : {}),
-      });
+      const candidatos = Array.from(
+        new Set([
+          modeloPreferido,
+          'gemini-4-hydrogen',
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+        ].filter(Boolean))
+      );
 
-      const texto =
-        interaction?.output_text ||
-        (Array.isArray(interaction?.steps)
-          ? interaction.steps
-            .filter((st) => st.type === 'model_output' && Array.isArray(st.content))
-            .flatMap((st) => st.content.filter((c) => c.type === 'text').map((c) => c.text))
-            .join('\n')
-          : '');
+      const prevId =
+        typeof interactionId === 'string' && interactionId.trim()
+          ? interactionId.trim()
+          : '';
 
-      if (!texto || !texto.trim()) return null;
+      let ultimoError = null;
 
+      for (const modeloCandidato of candidatos) {
+        const intentos = prevId
+          ? [
+              { usarPrevId: true, input: mensaje },
+              { usarPrevId: false, input: formatearEntradaConHistorial(mensaje, historial) },
+            ]
+          : [{ usarPrevId: false, input: formatearEntradaConHistorial(mensaje, historial) }];
+
+        for (const intento of intentos) {
+          try {
+            const interaction = await clienteGemini.interactions.create({
+              model: modeloCandidato,
+              system_instruction: systemInstruction,
+              input: intento.input,
+              ...(intento.usarPrevId ? { previous_interaction_id: prevId } : {}),
+            });
+
+            const texto =
+              interaction?.output_text ||
+              (Array.isArray(interaction?.steps)
+                ? interaction.steps
+                    .filter((st) => st.type === 'model_output' && Array.isArray(st.content))
+                    .flatMap((st) =>
+                      st.content.filter((c) => c.type === 'text').map((c) => c.text)
+                    )
+                    .join('\n')
+                : '');
+
+            if (texto && texto.trim()) {
+              return {
+                resultado: {
+                  texto: texto.trim(),
+                  interactionId: interaction.id || null,
+                  modelo: modeloCandidato,
+                  origen: 'gemini',
+                },
+                avisoIA: null,
+              };
+            }
+          } catch (errIntento) {
+            ultimoError = errIntento;
+            const msgErr = String(errIntento?.message || '');
+            if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msgErr)) {
+              console.warn('Error de autenticación en Gemini API:', msgErr);
+              return { resultado: null, avisoIA: 'API_KEY_INVALIDA' };
+            }
+            if (!intento.usarPrevId) {
+              break;
+            }
+          }
+        }
+      }
+
+      const msgFinal = String(ultimoError?.message || 'Respuesta vacía');
+      console.warn('Aviso en consulta Gemini:', msgFinal);
+      const esCuota = /429|RESOURCE_EXHAUSTED|quota/i.test(msgFinal);
       return {
-        texto: texto.trim(),
-        interactionId: interaction.id || null,
-        origen: 'gemini',
+        resultado: null,
+        avisoIA: esCuota ? 'CUOTA_AGOTADA' : 'ERROR_PROVEEDOR',
       };
     } catch (err) {
-      console.warn('Aviso en consulta Gemini (usando motor contextual local):', err.message);
-      return null;
+      console.warn('Aviso al inicializar Gemini:', err.message);
+      return { resultado: null, avisoIA: 'ERROR_PROVEEDOR' };
     }
+  }
+
+  async function consultarIA({ rol = 'publico', systemInstruction, mensaje, interactionId, historial = [] }) {
+    const cfg = obtenerConfiguracionIA();
+    if (!cfg.iaConfigurada) {
+      return { resultado: null, avisoIA: 'FALTA_API_KEY' };
+    }
+
+    // Público prioriza GROQ_API_KEY y respalda con Gemini; Propietario/Admin prioriza GEMINI_ADMIN_API_KEY y respalda con Groq
+    const orden = rol === 'publico' ? ['groq', 'gemini'] : ['gemini', 'groq'];
+    let ultimoAviso = null;
+
+    for (const proveedor of orden) {
+      if (proveedor === 'groq' && cfg.groqApiKey) {
+        const resGroq = await consultarGroq({
+          groqApiKey: cfg.groqApiKey,
+          groqModelo: cfg.groqModelo,
+          systemInstruction,
+          mensaje,
+          historial,
+        });
+        if (resGroq.resultado) return resGroq;
+        ultimoAviso = resGroq.avisoIA;
+      }
+
+      if (proveedor === 'gemini' && cfg.geminiApiKey) {
+        const resGem = await consultarSoloGemini({
+          geminiApiKey: cfg.geminiApiKey,
+          modeloPreferido: cfg.geminiModelo,
+          systemInstruction,
+          mensaje,
+          interactionId,
+          historial,
+        });
+        if (resGem.resultado) return resGem;
+        ultimoAviso = resGem.avisoIA;
+      }
+    }
+
+    return { resultado: null, avisoIA: ultimoAviso || 'ERROR_PROVEEDOR' };
   }
 
   /* =========================================================
@@ -882,6 +1152,24 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
      ENDPOINTS REST DE LOS ASISTENTES IA
      ========================================================= */
 
+  app.get('/api/asistente/estado', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const cfg = obtenerConfiguracionIA();
+    return res.json({
+      success: true,
+      iaConfigurada: cfg.iaConfigurada,
+      proveedores: {
+        groq: Boolean(cfg.groqApiKey),
+        gemini: Boolean(cfg.geminiApiKey),
+      },
+      modelos: {
+        publico: cfg.groqApiKey ? cfg.groqModelo : cfg.geminiModelo,
+        propietario: cfg.geminiApiKey ? cfg.geminiModelo : cfg.groqModelo,
+      },
+      geminiModeloSustituido: cfg.geminiModeloSustituido,
+    });
+  });
+
   app.post('/api/asistente/publico', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!verificarLimiteIp(req.ip)) {
@@ -902,6 +1190,38 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
     try {
       const establecimientos = await obtenerSnapshotPublico();
       const correoSoporte = obtenerCorreoContacto?.() || '';
+      const clienteActual =
+        typeof obtenerSesionClienteOpcional === 'function'
+          ? await obtenerSesionClienteOpcional(req).catch(() => null)
+          : null;
+
+      let contextoClienteTxt = '';
+      if (clienteActual) {
+        const [mascRes, citRes] = await Promise.all([
+          pool.query(
+            'SELECT nombre, especie, raza FROM public.mascotas_cliente WHERE id_usuario_cliente = $1 ORDER BY id ASC LIMIT 8',
+            [clienteActual.id]
+          ),
+          pool.query(
+            `
+            SELECT s.nombre_mascota, s.fecha_solicitada::text AS fecha, to_char(s.hora_solicitada, 'HH24:MI') AS hora,
+                   COALESCE(c.estado, s.estado) AS estado, n.nombre_establecimiento
+            FROM public.solicitudes_cita_publicas s
+            JOIN public.configuracion_negocio n ON n.id = s.id_negocio
+            LEFT JOIN public.citas c ON c.id_solicitud_publica = s.id AND c.id_negocio = s.id_negocio
+            WHERE (s.id_usuario_cliente = $1 OR (s.id_usuario_cliente IS NULL AND s.telefono = $2))
+              AND s.fecha_solicitada >= CURRENT_DATE
+            ORDER BY s.fecha_solicitada ASC, s.hora_solicitada ASC
+            LIMIT 5
+            `,
+            [clienteActual.id, clienteActual.telefono]
+          ),
+        ]);
+        const mascTxt = mascRes.rows.map((m) => `${m.nombre} (${m.especie}${m.raza ? `, ${m.raza}` : ''})`).join(', ') || 'ninguna registrada aún';
+        const citTxt = citRes.rows.map((c) => `${c.fecha} ${c.hora} para ${c.nombre_mascota} en ${c.nombre_establecimiento} [${c.estado}]`).join('; ') || 'sin citas próximas';
+        contextoClienteTxt = `\nCLIENTE CON SESIÓN INICIADA: ${clienteActual.nombre} | Mascotas: ${mascTxt} | Citas próximas: ${citTxt} (puede gestionarlas en /mi-cuenta).`;
+      }
+
       const baseLocal = responderPublicoLocal(
         mensaje,
         establecimientos,
@@ -920,22 +1240,25 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
         })
         .join('\n');
 
-      const respuestaLLM = await consultarGemini({
+      const { resultado: respuestaLLM, avisoIA } = await consultarIA({
+        rol: 'publico',
         systemInstruction: [
           'Eres el Asistente Virtual Público de VetStec (plataforma web mexicana de directorio y citas para veterinarias y estéticas caninas).',
           'Responde SIEMPRE en español claro, cálido, conciso (máximo 120 palabras) y usando viñetas cortas o **negritas** cuando ayude a la lectura.',
           'REGLAS ESTRICTAS:',
           '1) Usa ÚNICAMENTE los establecimientos reales listados abajo; nunca inventes clínicas, teléfonos ni precios.',
           '2) En el Directorio público solo se muestran Servicios y Citas (NO hay venta pública de productos en el directorio).',
-          '3) Solicitar citas en el Directorio es 100% gratuito y sin crear cuenta.',
+          '3) Los dueños de mascotas pueden solicitar citas gratis como invitados o creando su cuenta de cliente en /acceso para guardar sus mascotas y dar seguimiento a sus citas en /mi-cuenta.',
           '4) Si describen síntomas graves en una mascota, indica acudir de inmediato a valoración presencial, no automedicar y sugiere las veterinarias reales disponibles.',
           correoSoporte ? `5) Correo oficial de soporte VetStec: ${correoSoporte} (sección /contacto).` : '',
+          contextoClienteTxt,
           '',
           `ESTABLECIMIENTOS ACTIVOS EN DIRECTORIO (${establecimientos.length}):`,
           resumenBd || 'Sin establecimientos publicados en este momento.',
         ].join('\n'),
         mensaje,
         interactionId: req.body?.interactionId,
+        historial: Array.isArray(req.body?.historial) ? req.body.historial : [],
       });
 
       return res.json({
@@ -946,7 +1269,8 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
           sugerencias: baseLocal.sugerencias || [],
           contexto: baseLocal.contexto || {},
           interactionId: respuestaLLM?.interactionId || null,
-          modo: respuestaLLM ? 'gemini' : 'contextual-bd',
+          modo: respuestaLLM ? respuestaLLM.origen : 'contextual-bd',
+          avisoIA: respuestaLLM ? null : avisoIA,
         },
       });
     } catch (error) {
@@ -990,7 +1314,8 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
         ].join('\n')
         : 'Sin sucursal activa encontrada.';
 
-      const respuestaLLM = await consultarGemini({
+      const { resultado: respuestaLLM, avisoIA } = await consultarIA({
+        rol: 'propietario',
         systemInstruction: [
           'Eres el Copiloto Operativo para Propietarios de VetStec.',
           'Responde SIEMPRE en español claro, ejecutivo, práctico (máximo 130 palabras) usando viñetas y **negritas**.',
@@ -1002,6 +1327,7 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
         ].join('\n'),
         mensaje,
         interactionId: req.body?.interactionId,
+        historial: Array.isArray(req.body?.historial) ? req.body.historial : [],
       });
 
       return res.json({
@@ -1011,7 +1337,8 @@ module.exports = function registrarAsistenteIA(app, { pool, requireSesion, obten
           actions: baseLocal.actions || [],
           sugerencias: baseLocal.sugerencias || [],
           interactionId: respuestaLLM?.interactionId || null,
-          modo: respuestaLLM ? 'gemini' : 'contextual-bd',
+          modo: respuestaLLM ? respuestaLLM.origen : 'contextual-bd',
+          avisoIA: respuestaLLM ? null : avisoIA,
         },
       });
     } catch (error) {

@@ -88,6 +88,40 @@ const smtpTransporter = nodemailer.createTransport({
   },
 });
 
+function tieneGmailOAuth2() {
+  return Boolean(
+    process.env.GMAIL_CLIENT_ID &&
+      process.env.GMAIL_CLIENT_SECRET &&
+      process.env.GMAIL_REFRESH_TOKEN
+  );
+}
+
+async function obtenerAccessTokenGmail() {
+  const params = new URLSearchParams({
+    client_id: process.env.GMAIL_CLIENT_ID.trim(),
+    client_secret: process.env.GMAIL_CLIENT_SECRET.trim(),
+    refresh_token: process.env.GMAIL_REFRESH_TOKEN.trim(),
+    grant_type: 'refresh_token',
+  });
+
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  });
+
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Error OAuth2 Gmail (${resp.status}): ${body}`);
+  }
+  const data = await resp.json();
+  return data.access_token;
+}
+
+function codificarHeaderMime(texto) {
+  return `=?UTF-8?B?${Buffer.from(String(texto || ''), 'utf8').toString('base64')}?=`;
+}
+
 const emailTransporter = {
   async sendMail({ from, to, replyTo, subject, text, html }) {
     if (process.env.BREVO_API_KEY) {
@@ -114,6 +148,64 @@ const emailTransporter = {
       }
       return resp.json();
     }
+
+    if (tieneGmailOAuth2()) {
+      const accessToken = await obtenerAccessTokenGmail();
+      const boundary = `vetstec_${Date.now().toString(36)}`;
+      const headers = [
+        from ? `From: ${from}` : `From: VetStec <${obtenerCorreoContacto()}>`,
+        `To: ${String(to).trim()}`,
+        ...(replyTo ? [`Reply-To: ${String(replyTo).trim()}`] : []),
+        `Subject: ${codificarHeaderMime(subject)}`,
+        'MIME-Version: 1.0',
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+      ];
+
+      const partes = [
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from(String(text || ''), 'utf8').toString('base64'),
+      ];
+
+      if (html) {
+        partes.push(
+          `--${boundary}`,
+          'Content-Type: text/html; charset="UTF-8"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from(String(html), 'utf8').toString('base64')
+        );
+      }
+      partes.push(`--${boundary}--`, '');
+
+      const rawMime = [...headers, '', ...partes].join('\r\n');
+      const rawBase64Url = Buffer.from(rawMime, 'utf8')
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+
+      const sendResp = await fetch(
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ raw: rawBase64Url }),
+        }
+      );
+
+      if (!sendResp.ok) {
+        const errBody = await sendResp.text().catch(() => '');
+        throw new Error(`Gmail API error (${sendResp.status}): ${errBody}`);
+      }
+      return sendResp.json();
+    }
+
     return smtpTransporter.sendMail({
       from,
       to,
@@ -126,7 +218,11 @@ const emailTransporter = {
 };
 
 function obtenerCorreoContacto() {
-  return (process.env.CONTACT_EMAIL || process.env.EMAIL_USER || '').trim();
+  return (
+    process.env.CONTACT_EMAIL ||
+    process.env.EMAIL_USER ||
+    'vetstec.serviciotecnico@gmail.com'
+  ).trim();
 }
 
 function correoContactoConfigurado() {
@@ -134,6 +230,7 @@ function correoContactoConfigurado() {
   if (!destino) return false;
   return Boolean(
     process.env.BREVO_API_KEY ||
+      tieneGmailOAuth2() ||
       (process.env.EMAIL_USER && process.env.EMAIL_APP_PASSWORD)
   );
 }
@@ -1024,6 +1121,42 @@ app.post('/api/solicitudes-cita', async (req, res) => {
        GUARDAR SOLICITUD
        ========================= */
 
+    const sesionCliente =
+      typeof obtenerSesionClienteActual === 'function'
+        ? await obtenerSesionClienteActual(req, client)
+        : null;
+
+    let idMascotaCliente = Number(req.body?.idMascotaCliente);
+    if (!Number.isInteger(idMascotaCliente) || idMascotaCliente <= 0 || !sesionCliente) {
+      idMascotaCliente = null;
+    } else {
+      const mascotaPropia = await client.query(
+        'SELECT id FROM public.mascotas_cliente WHERE id = $1 AND id_usuario_cliente = $2 LIMIT 1',
+        [idMascotaCliente, sesionCliente.id]
+      );
+      if (!mascotaPropia.rowCount) {
+        idMascotaCliente = null;
+      }
+    }
+
+    if (sesionCliente && !idMascotaCliente && req.body?.guardarMascota === true) {
+      const totalM = await client.query(
+        'SELECT COUNT(*)::int AS total FROM public.mascotas_cliente WHERE id_usuario_cliente = $1',
+        [sesionCliente.id]
+      );
+      if (totalM.rows[0].total < 15) {
+        const nuevaMascota = await client.query(
+          `
+          INSERT INTO public.mascotas_cliente (id_usuario_cliente, nombre, especie)
+          VALUES ($1, $2, 'Perro')
+          RETURNING id
+          `,
+          [sesionCliente.id, mascota]
+        );
+        idMascotaCliente = nuevaMascota.rows[0]?.id || null;
+      }
+    }
+
     const insertResult =
       await client.query(
         `
@@ -1033,7 +1166,9 @@ app.post('/api/solicitudes-cita', async (req, res) => {
             telefono,
             fecha_solicitada,
             hora_solicitada,
-            estado
+            estado,
+            id_usuario_cliente,
+            id_mascota_cliente
           )
 
           VALUES (
@@ -1042,7 +1177,9 @@ app.post('/api/solicitudes-cita', async (req, res) => {
             $3,
             $4,
             $5,
-            'PENDIENTE'
+            'PENDIENTE',
+            $6,
+            $7
           )
 
           RETURNING
@@ -1060,6 +1197,8 @@ app.post('/api/solicitudes-cita', async (req, res) => {
           telefonoLimpio,
           fecha,
           hora,
+          sesionCliente ? sesionCliente.id : null,
+          idMascotaCliente,
         ]
       );
 
@@ -1847,6 +1986,16 @@ const { requireSesion, requireSesionConArchivos, requireNegocioAprobado } =
     allowedOrigins,
   });
 
+const {
+  obtenerSesionClienteOpcional: obtenerSesionClienteActual,
+  SQL_ESQUEMA_CLIENTES,
+} = require('./routes/autenticacionCliente')(app, {
+  pool,
+  bcrypt,
+  crypto,
+  allowedOrigins,
+});
+
 const { requirePropietario, requireSucursal } =
     require('./routes/propietario')(app, {
     pool,
@@ -1861,7 +2010,7 @@ require('./routes/productosPrivados')(app, {
   requireSesion,
   requirePropietario,
   requireSucursal,
-});;
+});
 
   require('./routes/autenticacionAdmin')(app, {
   pool,
@@ -1876,6 +2025,7 @@ require('./routes/productosPrivados')(app, {
     pool,
     requireSesion,
     obtenerCorreoContacto,
+    obtenerSesionClienteOpcional: obtenerSesionClienteActual,
   });
 
 /* =========================================================
@@ -2003,6 +2153,12 @@ async function startServer() {
       `)
       .catch((err) => {
         console.warn('Aviso en verificación inicial de tablas:', err.message);
+      });
+
+    await pool
+      .query(SQL_ESQUEMA_CLIENTES)
+      .catch((err) => {
+        console.warn('Aviso al verificar tablas de clientes:', err.message);
       });
 
     console.log(

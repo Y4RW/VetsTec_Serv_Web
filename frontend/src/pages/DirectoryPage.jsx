@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useClientAuth } from '../context/ClientAuthContext';
+import { clientAuthApi } from '../lib/clientAuthApi';
 
 /* =========================================================
    UTILIDADES
@@ -87,6 +90,11 @@ function formatPrice(value) {
    ========================================================= */
 
 export default function DirectoryPage() {
+  const { estadoCliente, cliente } = useClientAuth();
+  const [mascotasCliente, setMascotasCliente] = useState([]);
+  const [idMascotaSel, setIdMascotaSel] = useState(null);
+  const [guardarMascotaNueva, setGuardarMascotaNueva] = useState(true);
+
   const [establishments, setEstablishments] =
     useState([]);
 
@@ -239,6 +247,16 @@ export default function DirectoryPage() {
     loadEstablishments();
   }, []);
 
+  useEffect(() => {
+    if (estadoCliente !== 'autenticado') {
+      setMascotasCliente([]);
+      return;
+    }
+    clientAuthApi('mascotas')
+      .then((lista) => setMascotasCliente(Array.isArray(lista) ? lista : []))
+      .catch(() => {});
+  }, [estadoCliente]);
+
   /* =========================================================
      BUSCADOR
      ========================================================= */
@@ -316,8 +334,16 @@ async function openEstablishment(item, triggerElement = null) {
 
     setSelectedDay(null);
     setSelectedTime('');
-    setPetName('');
-    setPhone('');
+    if (estadoCliente === 'autenticado' && cliente) {
+      const primeraMascota = mascotasCliente[0] || null;
+      setIdMascotaSel(primeraMascota ? primeraMascota.id : null);
+      setPetName(primeraMascota ? primeraMascota.nombre : '');
+      setPhone(cliente.telefono || '');
+    } else {
+      setIdMascotaSel(null);
+      setPetName('');
+      setPhone('');
+    }
     setFormError('');
     setRequestSent(false);
 
@@ -432,6 +458,7 @@ async function openEstablishment(item, triggerElement = null) {
         '/api/solicitudes-cita',
         {
           method: 'POST',
+          credentials: 'same-origin',
 
           headers: {
             'Content-Type':
@@ -453,6 +480,13 @@ async function openEstablishment(item, triggerElement = null) {
 
             hora:
               selectedTime,
+
+            ...(estadoCliente === 'autenticado'
+              ? {
+                  idMascotaCliente: idMascotaSel,
+                  guardarMascota: !idMascotaSel && guardarMascotaNueva,
+                }
+              : {}),
           }),
         }
       );
@@ -1256,8 +1290,55 @@ async function openEstablishment(item, triggerElement = null) {
                       <form className="appointment-form" onSubmit={submitAppointment}>
                         <div className="appointment-form-heading">
                           <h4>Datos para solicitar la cita</h4>
-                          <p>No necesitas crear una cuenta.</p>
+                          {estadoCliente === 'autenticado' && cliente ? (
+                            <p className="appointment-client-banner">
+                              🐾 Conectado como <strong>{cliente.nombre}</strong> — tu solicitud quedará vinculada a{' '}
+                              <Link to="/mi-cuenta" onClick={closeModal}>
+                                Mi cuenta
+                              </Link>
+                              .
+                            </p>
+                          ) : (
+                            <p>
+                              Puedes agendar rápido sin cuenta o{' '}
+                              <Link to="/acceso?volver=/directorio" onClick={closeModal}>
+                                iniciar sesión / registrarte gratis
+                              </Link>{' '}
+                              para guardar tus mascotas y dar seguimiento a tus citas.
+                            </p>
+                          )}
                         </div>
+
+                        {estadoCliente === 'autenticado' && mascotasCliente.length > 0 && (
+                          <div className="directory-pet-chips">
+                            <span>Elige una de tus mascotas:</span>
+                            <div className="directory-pet-chips-list">
+                              {mascotasCliente.map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  className={`directory-pet-chip ${idMascotaSel === m.id ? 'active' : ''}`}
+                                  onClick={() => {
+                                    setIdMascotaSel(m.id);
+                                    setPetName(m.nombre);
+                                  }}
+                                >
+                                  {m.especie === 'Gato' ? '🐱' : '🐶'} {m.nombre}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                className={`directory-pet-chip ${idMascotaSel === null ? 'active' : ''}`}
+                                onClick={() => {
+                                  setIdMascotaSel(null);
+                                  setPetName('');
+                                }}
+                              >
+                                + Otra mascota
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         <div className="appointment-fields">
                           <div className="form-field">
@@ -1266,10 +1347,27 @@ async function openEstablishment(item, triggerElement = null) {
                               id="pet-name"
                               type="text"
                               value={petName}
-                              onChange={(event) => setPetName(event.target.value)}
+                              onChange={(event) => {
+                                const val = event.target.value;
+                                setPetName(val);
+                                const coincidencia = mascotasCliente.find(
+                                  (m) => m.nombre.toLowerCase() === val.trim().toLowerCase()
+                                );
+                                setIdMascotaSel(coincidencia ? coincidencia.id : null);
+                              }}
                               placeholder="Ej. Milo"
                               maxLength={60}
                             />
+                            {estadoCliente === 'autenticado' && idMascotaSel === null && petName.trim() && (
+                              <label className="directory-save-pet-check">
+                                <input
+                                  type="checkbox"
+                                  checked={guardarMascotaNueva}
+                                  onChange={(e) => setGuardarMascotaNueva(e.target.checked)}
+                                />
+                                Guardar a “{petName.trim()}” en Mis Mascotas
+                              </label>
+                            )}
                           </div>
 
                           <div className="form-field">
@@ -1356,6 +1454,16 @@ async function openEstablishment(item, triggerElement = null) {
                         >
                           💬 Enviar comprobante por WhatsApp
                         </a>
+                      )}
+
+                      {estadoCliente === 'autenticado' && (
+                        <Link
+                          to="/mi-cuenta"
+                          className="button button-primary"
+                          onClick={closeModal}
+                        >
+                          📅 Ver mis citas en Mi cuenta
+                        </Link>
                       )}
 
                       <button
