@@ -6,6 +6,7 @@ const navItems = [
   { to: '/', label: 'Inicio', end: true },
   { to: '/directorio', label: 'Directorio' },
   { to: '/contacto', label: 'Contacto' },
+  { to: '/estadisticas', label: 'Estadísticas' },
 ];
 
 export default function PublicLayout() {

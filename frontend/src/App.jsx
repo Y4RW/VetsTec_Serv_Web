@@ -11,16 +11,20 @@ import PanelPage from './pages/PanelPage';
 import NotFoundPage from './pages/NotFoundPage';
 import AdminModule from './admin/AdminModule';
 import VetStecChatbot from './components/VetStecChatbot';
+import ContadorVistas from './ContadorVistas';
+import EstadisticasPage from './pages/EstadisticasPage';
 
 export default function App() {
   return (
     <>
+      <ContadorVistas />
       <Routes>
         <Route path="/admin/*" element={<AdminModule />} />
         <Route element={<AuthProvider><PublicLayout /></AuthProvider>}>
           <Route path="/" element={<HomePage />} />
           <Route path="/directorio" element={<DirectoryPage />} />
           <Route path="/contacto" element={<ContactPage />} />
+          <Route path="/estadisticas" element={<EstadisticasPage />} />
           <Route path="/acceso" element={<LoginPage />} />
           <Route path="/registro" element={<RegisterPage />} />
           <Route element={<RequireSession />}>

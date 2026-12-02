@@ -16,7 +16,8 @@ const YAML = require("yaml");
 const swaggerUi = require("swagger-ui-express");
 const helmet = require('helmet');
 const morgan = require('morgan');
-const { cuentaVerificadaSQL } = require('./lib/cuentasEstablecimiento');
+const { cuentaVerificadaSQL } = require('./lib/cuentasEstablecimiento');require('./routes/asistenteIA')
+
 
 const {
   reservas: reservasCitas,
@@ -1877,6 +1878,8 @@ require('./routes/productosPrivados')(app, {
     requireSesion,
     obtenerCorreoContacto,
   });
+
+  require('./routes/estadisticas')(app, { pool });
 
 /* =========================================================
    404 PARA RUTAS API INEXISTENTES
